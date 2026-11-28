@@ -12,6 +12,8 @@
 
 ### Bug fixes
 
+- [#51](https://github.com/bbatsov/super-save/issues/51): Save the buffer you
+  switch away from on buffer and window switches, not the one you switch to.
 - Remove unnecessary `save-excursion` in `super-save-buffer` that caused point
   to jump to the beginning of the buffer when `before-save-hook` formatters
   (e.g., `cider-format-buffer`) replaced buffer content.

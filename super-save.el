@@ -80,7 +80,10 @@ Uses `after-focus-change-function' to detect focus changes."
   :package-version '(super-save . "0.5.0"))
 
 (defcustom super-save-when-buffer-switched t
-  "Save buffers when the selected window's buffer changes.
+  "Save the buffer you were in when you switch to another buffer.
+That is, when the selected window shows another buffer, or another
+window or frame gets selected.  Selecting the minibuffer doesn't
+count, but the window you end up in after leaving it does.
 Uses `window-buffer-change-functions' and
 `window-selection-change-functions' to detect buffer switches.
 This catches all buffer switches regardless of how they happen,
@@ -318,19 +321,74 @@ detect automatic saves and skip expensive processing."
   (unless (seq-some #'frame-focus-state (frame-list))
     (super-save-command)))
 
-(defvar super-save--window-change-pending nil
-  "Non-nil when a window-change save is already scheduled for this command loop.")
+(defvar super-save--selected-buffer nil
+  "The selected window's buffer when the window change functions last ran.")
 
 (defun super-save-window-change-handler (&optional _frame)
-  "Save buffers when the window buffer or selection changes.
+  "Save the buffer you were in when you switch to another buffer.
 Intended for use with `window-buffer-change-functions' and
-`window-selection-change-functions'.  Uses a flag to avoid
-duplicate saves when both hooks fire for the same event."
-  (unless super-save--window-change-pending
-    (setq super-save--window-change-pending t)
-    (run-at-time 0 nil (lambda ()
-                         (setq super-save--window-change-pending nil)
-                         (super-save-command)))))
+`window-selection-change-functions'.  The minibuffer doesn't count
+as a buffer you switch to.  The save happens right after the
+redisplay that runs the hooks, as saving can run arbitrary code."
+  (let ((window (selected-window)))
+    (unless (window-minibuffer-p window)
+      (let ((buffer (window-buffer window))
+            (left super-save--selected-buffer))
+        (unless (eq buffer left)
+          (setq super-save--selected-buffer buffer)
+          (when left
+            (run-at-time 0 nil #'super-save--save-left-buffer left)))))))
+
+(defun super-save--save-left-buffer (buffer)
+  "Save BUFFER, which you just switched away from.
+When `super-save-all-buffers' is non-nil, save all modified buffers
+as well.  If BUFFER is gone, save the buffer you're in instead:
+leaving an org-src or edit-indirect buffer for good kills it, and its
+edits are then in the buffer you're back in."
+  (let ((super-save-in-progress t)
+        (window (and (buffer-live-p buffer) (get-buffer-window buffer t))))
+    (cond
+     ((not (buffer-live-p buffer))
+      (super-save-buffer (window-buffer (selected-window))))
+     ;; A `before-save-hook' function that replaces the whole text
+     ;; (e.g. `cider-format-buffer') can only put point back, which
+     ;; keeps the cursor in place in the selected window alone.
+     ;; Selecting another window also keeps the cursor of yours where
+     ;; it is, whatever the save does to its buffer.
+     (window
+      (with-selected-window window
+        (super-save-buffer buffer)))
+     (t
+      (super-save--save-hidden-buffer buffer)))
+    (when super-save-all-buffers
+      (mapc #'super-save-buffer (buffer-list)))))
+
+(defun super-save--save-hidden-buffer (buffer)
+  "Save BUFFER, which no window shows, without moving any cursor.
+Saving can move point in the buffer you're in (`org-edit-src-save'
+writes the edits back to the Org buffer and moves point there).  And
+a save that replaces the whole text of BUFFER moves the positions
+that windows remember for it (see `window-prev-buffers'), which
+`switch-to-buffer' takes you back to, to its start."
+  (let* ((window (selected-window))
+         (point (copy-marker (window-point window)))
+         (remembered nil))
+    (dolist (other (window-list-1 nil 'nomini t))
+      (dolist (marker (cdr (assq buffer (window-prev-buffers other))))
+        (push (cons marker (marker-position marker)) remembered)))
+    (unwind-protect
+        (super-save-buffer buffer)
+      (when (and (window-live-p window)
+                 (eq (window-buffer window) (marker-buffer point)))
+        (set-window-point window point))
+      (set-marker point nil)
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (pcase-dolist (`(,marker . ,position) remembered)
+            (when (and position
+                       (/= position (point-min))
+                       (eql (marker-position marker) (point-min)))
+              (set-marker marker (min position (point-max))))))))))
 
 (defun super-save-initialize ()
   "Setup super-save's advice and hooks."
@@ -342,6 +400,7 @@ duplicate saves when both hooks fire for the same event."
     (add-function :after after-focus-change-function
                   #'super-save-focus-change-handler))
   (when super-save-when-buffer-switched
+    (setq super-save--selected-buffer (window-buffer (selected-window)))
     (add-hook 'window-buffer-change-functions #'super-save-window-change-handler)
     (add-hook 'window-selection-change-functions #'super-save-window-change-handler)))
 
