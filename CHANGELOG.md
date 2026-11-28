@@ -2,21 +2,26 @@
 
 ## main (unreleased)
 
+## 0.5.1 (2026-11-28)
+
 ### New features
 
-- `super-save-auto-save-when-idle` now respects buffer-local values, so idle
+- [#26](https://github.com/bbatsov/super-save/issues/26):
+  `super-save-auto-save-when-idle` now respects buffer-local values, so idle
   saving can be disabled per buffer or per mode.
-- Add `super-save-in-progress` variable, bound to `t` during auto-save
-  operations.  Save hook functions can check this to skip expensive processing
-  (e.g., code formatters, database syncs) during automatic saves.
+- [#24](https://github.com/bbatsov/super-save/issues/24): Add
+  `super-save-in-progress` variable, bound to `t` during auto-save operations.
+  Save hook functions can check this to skip expensive processing (e.g., code
+  formatters, database syncs) during automatic saves.
 
 ### Bug fixes
 
 - [#51](https://github.com/bbatsov/super-save/issues/51): Save the buffer you
   switch away from on buffer and window switches, not the one you switch to.
-- Remove unnecessary `save-excursion` in `super-save-buffer` that caused point
-  to jump to the beginning of the buffer when `before-save-hook` formatters
-  (e.g., `cider-format-buffer`) replaced buffer content.
+- [#45](https://github.com/bbatsov/super-save/issues/45): Remove unnecessary
+  `save-excursion` in `super-save-buffer` that caused point to jump to the
+  beginning of the buffer when `before-save-hook` formatters (e.g.,
+  `cider-format-buffer`) replaced buffer content.
 
 ## 0.5.0 (2026-03-18)
 
