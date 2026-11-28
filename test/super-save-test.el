@@ -27,6 +27,38 @@
        (when (file-exists-p temp-file)
          (delete-file temp-file)))))
 
+;; Batch Emacs never runs the window change functions, so the specs
+;; call the handler after each change themselves.
+(defmacro super-save-test-with-two-files (&rest body)
+  "Visit two temp files as `buffer-a' and `buffer-b', run BODY, then clean up.
+BODY starts in a single window showing `buffer-a', which the window
+change handler knows as the selected buffer."
+  (declare (indent 0) (debug body))
+  `(let* ((file-a (make-temp-file "super-save-test-a"))
+          (file-b (make-temp-file "super-save-test-b"))
+          (buffer-a (find-file-noselect file-a))
+          (buffer-b (find-file-noselect file-b)))
+     (unwind-protect
+         (save-window-excursion
+           (delete-other-windows)
+           (switch-to-buffer buffer-a)
+           (setq super-save--selected-buffer buffer-a)
+           ,@body)
+       (dolist (buffer (list buffer-a buffer-b))
+         (with-current-buffer buffer
+           (set-buffer-modified-p nil)
+           (kill-buffer)))
+       (delete-file file-a)
+       (delete-file file-b))))
+
+(defun super-save-test-format ()
+  "Replace the whole text and put point back, like `cider-format-buffer'."
+  (let ((point (point))
+        (text (buffer-string)))
+    (erase-buffer)
+    (insert text)
+    (goto-char point)))
+
 ;;; Mode activation
 
 (describe "super-save-mode"
@@ -61,6 +93,14 @@
       (expect (memq #'super-save-window-change-handler
                     window-selection-change-functions)
               :to-be-truthy)))
+
+  (it "starts from the selected window's buffer when enabled"
+    (let ((super-save-when-buffer-switched t)
+          (super-save--selected-buffer nil))
+      (with-temp-buffer
+        (super-save-mode +1))
+      (expect super-save--selected-buffer
+              :to-be (window-buffer (selected-window)))))
 
   (it "does not register window-change hooks when super-save-when-buffer-switched is nil"
     (let ((super-save-when-buffer-switched nil))
@@ -395,6 +435,188 @@
     (spy-on 'super-save-command)
     (super-save-focus-change-handler)
     (expect 'super-save-command :not :to-have-been-called)))
+
+;;; Window change handler
+
+(describe "super-save-window-change-handler"
+  (before-each
+    (spy-on 'run-at-time :and-call-fake
+            (lambda (_time _repeat function &rest args)
+              (apply function args))))
+
+  (it "saves the buffer switched away from, not the one switched to"
+    (super-save-test-with-two-files
+      (with-current-buffer buffer-a (insert "a"))
+      (with-current-buffer buffer-b (insert "b"))
+      (switch-to-buffer buffer-b)
+      (super-save-window-change-handler)
+      (expect (buffer-modified-p buffer-a) :not :to-be-truthy)
+      (expect (buffer-modified-p buffer-b) :to-be-truthy)))
+
+  (it "saves the buffer of the window that lost the selection"
+    (super-save-test-with-two-files
+      (with-current-buffer buffer-a (insert "a"))
+      (let ((window-b (split-window)))
+        (set-window-buffer window-b buffer-b)
+        (select-window window-b)
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-a) :not :to-be-truthy))))
+
+  (it "saves the buffer of a deleted window"
+    (super-save-test-with-two-files
+      (let ((window-b (split-window)))
+        (set-window-buffer window-b buffer-b)
+        (select-window window-b)
+        (super-save-window-change-handler)
+        (with-current-buffer buffer-b (insert "b"))
+        (delete-window window-b)
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-b) :not :to-be-truthy))))
+
+  (it "does not save when another window shows the same buffer"
+    (super-save-test-with-two-files
+      (with-current-buffer buffer-a (insert "a"))
+      (select-window (split-window))
+      (super-save-window-change-handler)
+      (expect 'run-at-time :not :to-have-been-called)
+      (expect (buffer-modified-p buffer-a) :to-be-truthy)))
+
+  (it "does not save when the minibuffer gets the selection"
+    (super-save-test-with-two-files
+      (with-current-buffer buffer-a (insert "a"))
+      (select-window (minibuffer-window))
+      (super-save-window-change-handler)
+      (expect 'run-at-time :not :to-have-been-called)))
+
+  (it "saves the buffer left through the minibuffer"
+    (super-save-test-with-two-files
+      (with-current-buffer buffer-a (insert "a"))
+      (let ((window-b (split-window)))
+        (set-window-buffer window-b buffer-b)
+        (select-window (minibuffer-window))
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-a) :to-be-truthy)
+        (select-window window-b)
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-a) :not :to-be-truthy))))
+
+  (it "does not save when the minibuffer gives the selection back"
+    (super-save-test-with-two-files
+      (with-current-buffer buffer-a (insert "a"))
+      (let ((window-a (selected-window)))
+        (select-window (minibuffer-window))
+        (super-save-window-change-handler)
+        (select-window window-a)
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-a) :to-be-truthy))))
+
+  (it "saves once when both hooks run for a switch"
+    (super-save-test-with-two-files
+      (spy-on 'run-at-time)
+      (switch-to-buffer buffer-b)
+      (super-save-window-change-handler)
+      (super-save-window-change-handler)
+      (expect 'run-at-time :to-have-been-called-times 1)))
+
+  (it "saves the buffer you're in when the buffer you left is gone"
+    ;; like leaving an org-src buffer with C-c ', which writes the edits
+    ;; back to the Org buffer and kills the org-src buffer
+    (super-save-test-with-two-files
+      (let ((edit-buffer (generate-new-buffer "super-save-test-edit")))
+        (switch-to-buffer edit-buffer)
+        (super-save-window-change-handler)
+        (with-current-buffer buffer-b (insert "b"))
+        (kill-buffer edit-buffer)
+        (switch-to-buffer buffer-b)
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-b) :not :to-be-truthy))))
+
+  (it "keeps the cursor of the window you left when a formatter replaces the text"
+    (super-save-test-with-two-files
+      (insert "line1\nline2\n")
+      (add-hook 'before-save-hook #'super-save-test-format nil t)
+      (goto-char 8)
+      (let ((window-a (selected-window))
+            (window-b (split-window)))
+        (set-window-buffer window-b buffer-b)
+        (select-window window-b)
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-a) :not :to-be-truthy)
+        (expect (window-point window-a) :to-equal 8))))
+
+  (it "keeps where C-x b takes you back to when a formatter replaces the text"
+    (super-save-test-with-two-files
+      (insert "line1\nline2\n")
+      (add-hook 'before-save-hook #'super-save-test-format nil t)
+      (goto-char 8)
+      (switch-to-buffer buffer-b)
+      (super-save-window-change-handler)
+      (expect (buffer-modified-p buffer-a) :not :to-be-truthy)
+      (switch-to-buffer buffer-a)
+      (expect (point) :to-equal 8)))
+
+  (it "does not move the cursor in the buffer you switched to"
+    (super-save-test-with-two-files
+      (insert "a")
+      ;; like `org-edit-src-save', which moves point in the Org buffer
+      (add-hook 'before-save-hook
+                (lambda () (with-current-buffer buffer-b (goto-char (point-min))))
+                nil t)
+      (with-current-buffer buffer-b (insert "line1\nline2\n"))
+      (switch-to-buffer buffer-b)
+      (goto-char 8)
+      (super-save-window-change-handler)
+      (expect (buffer-modified-p buffer-a) :not :to-be-truthy)
+      (expect (point) :to-equal 8)))
+
+  (it "saves all modified buffers when super-save-all-buffers is t"
+    (super-save-test-with-two-files
+      (let ((super-save-all-buffers t))
+        (with-current-buffer buffer-a (insert "a"))
+        (with-current-buffer buffer-b (insert "b"))
+        (switch-to-buffer buffer-b)
+        (super-save-window-change-handler)
+        (expect (buffer-modified-p buffer-a) :not :to-be-truthy)
+        (expect (buffer-modified-p buffer-b) :not :to-be-truthy)))))
+
+;; Batch Emacs runs the window change functions when it redisplays,
+;; once `redisplay-skip-initial-frame' is off (Emacs 29 and newer).
+(describe "super-save-mode with the window change functions"
+  (before-each
+    (spy-on 'run-at-time :and-call-fake
+            (lambda (_time _repeat function &rest args)
+              (apply function args))))
+
+  (it "saves the buffer you switch away from, once"
+    (assume (>= emacs-major-version 29) "Needs Emacs 29 or newer")
+    (let ((redisplay-skip-initial-frame nil))
+      (super-save-test-with-two-files
+        (unwind-protect
+            (progn
+              (super-save-mode +1)
+              (redisplay t)
+              (insert "a")
+              (spy-on 'super-save-buffer :and-call-through)
+              (switch-to-buffer buffer-b)
+              (redisplay t)
+              (expect (buffer-modified-p buffer-a) :not :to-be-truthy)
+              (expect 'super-save-buffer :to-have-been-called-times 1))
+          (super-save-mode -1)))))
+
+  (it "saves the buffer of the window you leave"
+    (assume (>= emacs-major-version 29) "Needs Emacs 29 or newer")
+    (let ((redisplay-skip-initial-frame nil))
+      (super-save-test-with-two-files
+        (unwind-protect
+            (let ((window-b (split-window)))
+              (set-window-buffer window-b buffer-b)
+              (super-save-mode +1)
+              (redisplay t)
+              (insert "a")
+              (select-window window-b)
+              (redisplay t)
+              (expect (buffer-modified-p buffer-a) :not :to-be-truthy))
+          (super-save-mode -1))))))
 
 ;;; Trailing whitespace
 
